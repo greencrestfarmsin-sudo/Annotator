@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>HenSense — Poultry Behaviour Annotation</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Sora:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<script type="module">
+import { initializeApp }           from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+  from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+import { getFirestore, doc, setDoc, getDoc, collection, getDocs, updateDoc,
+         deleteDoc, serverTimestamp, where, query, writeBatch }
+  from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+import { getStorage, ref as SR, uploadBytesResumable, getDownloadURL, deleteObject }
+  from "https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js";
+
+/* ══════════════════════════════════════════════════════════════════
+   PASTE YOUR FIREBASE CONFIG HERE
+   Firebase Console → Project settings → Your apps → Web → Config
+══════════════════════════════════════════════════════════════════ */
+const firebaseConfig = {
+  apiKey: "AIzaSyA7T7GN-0IY9wtG_HOUDM6hq2uC9HF3Kik",
+  authDomain: "hensense-annotator.firebaseapp.com",
+  projectId: "hensense-annotator",
+  storageBucket: "hensense-annotator.firebasestorage.app",
+  messagingSenderId: "733598024396",
+  appId: "1:733598024396:web:e12ebe979998eddab73869",
+  measurementId: "G-B4LWJT3BCE"
+};
+
+const fbApp   = initializeApp(firebaseConfig);
+const auth    = getAuth(fbApp);
+const db      = getFirestore(fbApp);
+const storage = getStorage(fbApp);
+
+/* ── Default schema ─────────────────────────────────────────────── */
+const DEFAULT_SCHEMA = {
+  categories: [
+    { id:"activity", label:"Activity", required:true,
+      options:["Eating","Drinking","Resting","Walking","Standing","Pecking","Running","Sleeping","Unknown"] },
+    { id:"posture",  label:"Posture",  required:true,
+      options:["Upright","Lying","Crouching","Hunched","Alert","Drooping","Sitting","Unknown"] },
+    { id:"feathers", label:"Feather Condition", required:false,
+      options:["Smooth","Ruffled","Dirty","Clean","Missing","Damaged","Glossy","Dull","Unknown"] }
+  ],
+  questions: [
+    { id:"q_lethargic", label:"Appears lethargic or weak?",     type:"yesno", required:false },
+    { id:"q_stressed",  label:"Appears stressed or aggressive?", type:"yesno", required:false },
+    { id:"q_injury",    label:"Visible signs of injury?",        type:"yesno", required:false }
+  ]
+};
+
+/* ── State ──────────────────────────────────────────────────────── */
+let ME=null, PROFILE=null, SCHEMA=null;
+let BATCH=null, IMAGES=[], IDX=0, ANNS={}, CUR={};
+
+/* ══════════════════════════════════════════════════════════════════  AUTH  */
+onAuthStateChanged(auth, async user => {
+  if (user) {
+    ME = user;
+    const snap = await getDoc(doc(db,"users",user.uid));
+    if (!snap.exists()) { await signOut(auth); return showLogin("Access denied."); }
+    PROFILE = snap.data();
+    enterApp();
+  } else { ME=PROFILE=null; showLogin(); }
+});
+
+window.doLogin = async () => {
+  const e=$("loginEmail").value.trim(), p=$("loginPass").value;
+  stat("loginStat","",""); if(!e||!p) return stat("loginStat","err","Fill all fields.");
+  try {
+    $("loginBtn").disabled=true; $("loginBtn").textContent="Signing in…";
+    await signInWithEmailAndPassword(auth,e,p);
+  } catch(err) {
+    stat("loginStat","err","Invalid email or password.");
+    $("loginBtn").disabled=false; $("loginBtn").textContent="Sign In";
+  }
+};
+window.doLogout = () => signOut(auth);
+
+/* ══════════════════════════════════════════════════════════════════  ROUTING  */
+function showLogin(msg="") {
+  $("loginPage").style.display="flex";
+  $("appWrap").style.display="none";
+  if(msg) stat("loginStat","err",msg);
+}
+function enterApp() {
+  $("loginPage").style.display="none";
+  $("appWrap").style.display="flex";
+  $("sideUserName").textContent = PROFILE.displayName||ME.email;
+  $("sideUserRole").textContent = PROFILE.role==="admin"?"⭐ Admin":"🔬 Annotator";
+  document.querySelectorAll(".admin-only").forEach(el=>el.style.display=PROFILE.role==="admin"?"":"none");
+  PROFILE.role==="admin" ? goPage("pgDash") : goPage("pgMyBatches");
+}
+window.goPage = id => {
+  document.querySelectorAll(".page").forEach(p=>p.style.display="none");
+  const el=$(id);
+  if(id==="pgAnnotate"){ el.style.cssText="display:flex;flex-direction:column;height:100%"; }
+  else { el.style.display="block"; }
+  document.querySelectorAll(".nav-item").forEach(n=>n.classList.remove("active"));
+  const nav=document.querySelector(`[data-page="${id}"]`);
+  if(nav) nav.classList.add("active");
+  closeSidebar();
+  const load={pgDash:loadDash,pgMyBatches:loadMyBatches,pgUsers:loadUsers,
+    pgBatches:loadBatches,pgSchema:loadSchema,pgResults:loadResults};
+  if(load[id]) load[id]();
+};
+window.openSidebar  = ()=>{ $("sidebar").classList.add("open");  $("overlay").classList.add("show"); };
+window.closeSidebar = ()=>{ $("sidebar").classList.remove("open");$("overlay").classList.remove("show"); };
+
+/* ══════════════════════════════════════════════════════════════════  SCHEMA  */
+async function getSchema() {
+  if(SCHEMA) return SCHEMA;
+  const snap=await getDoc(doc(db,"config","schema"));
+  SCHEMA=snap.exists()?snap.data():DEFAULT_SCHEMA;
+  if(!snap.exists()) await setDoc(doc(db,"config","schema"),DEFAULT_SCHEMA);
+  return SCHEMA;
+}
+
+/* ══════════════════════════════════════════════════════════════════  DASHBOARD  */
+async function loadDash() {
+  const [us,bs,as]=await Promise.all([getDocs(collection(db,"users")),
+    getDocs(collection(db,"batches")),getDocs(collection(db,"annotations"))]);
+  $("dAnnotators").textContent=us.docs.filter(d=>d.data().role!=="admin").length;
+  $("dBatches").textContent=bs.size;
+  $("dAnnotations").textContent=as.size;
+  const tot=bs.docs.reduce((s,d)=>s+(d.data().imageCount||0),0);
+  $("dCompletion").textContent=(tot?Math.round(as.size/tot*100):0)+"%";
+  let html="";
+  bs.docs.forEach(d=>{
+    const b=d.data(),done=b.completedCount||0,tot2=b.imageCount||0,p=tot2?Math.round(done/tot2*100):0;
+    html+=`<div class="dash-batch">
+      <div class="db-hd"><span class="db-name">${x(b.name)}</span><span class="db-ann">👤 ${x(b.assignedToName||"Unassigned")}</span></div>
+      <div class="db-pb"><div class="db-pf" style="width:${p}%"></div></div>
+      <div class="db-meta">${done}/${tot2} images · ${p}%</div></div>`;
+  });
+  $("dashBatches").innerHTML=html||`<div class="empty">No batches yet.</div>`;
+}
+
+/* ══════════════════════════════════════════════════════════════════  USERS  */
+async function loadUsers() {
+  $("userTW").innerHTML=`<div class="loading">Loading…</div>`;
+  const snap=await getDocs(collection(db,"users"));
+  if(snap.empty){$("userTW").innerHTML=`<div class="empty">No users.</div>`;return;}
+  let rows="";
+  snap.docs.forEach(d=>{
+    const u=d.data(),isSelf=d.id===ME.uid;
+    rows+=`<tr><td><b>${x(u.displayName||"—")}</b></td><td class="td-m">${x(u.email)}</td>
+      <td><span class="chip ${u.role==="admin"?"ch-a":"ch-u"}">${u.role}</span></td>
+      <td>${isSelf?`<span class="td-m">You</span>`:`<button class="tbtn tbtn-d" onclick="removeUser('${d.id}','${x(u.displayName)}')">Remove</button>`}</td></tr>`;
+  });
+  $("userTW").innerHTML=`<table class="dtable"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+window.createUser = async () => {
+  const name=$("uName").value.trim(),email=$("uEmail").value.trim(),
+    pass=$("uPass").value,role=$("uRole").value;
+  if(!name||!email||!pass) return stat("uStat","err","All fields required.");
+  if(pass.length<6) return stat("uStat","err","Password needs 6+ characters.");
+  stat("uStat","","Creating…");
+  try {
+    const {initializeApp:i2}=await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js");
+    const {getAuth:ga2,createUserWithEmailAndPassword:cu2}=await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js");
+    const a2=ga2(i2(firebaseConfig,"sec_"+Date.now()));
+    const cred=await cu2(a2,email,pass); await a2.signOut();
+    await setDoc(doc(db,"users",cred.user.uid),{displayName:name,email,role,createdAt:serverTimestamp()});
+    stat("uStat","ok",`✓ ${name} created as ${role}.`);
+    $("uName").value=$("uEmail").value=$("uPass").value="";
+    await loadUsers();
+  } catch(e){ stat("uStat","err",e.code==="auth/email-already-in-use"?"Email already registered.":e.message); }
+};
+window.removeUser = async (uid,name)=>{
+  if(!confirm(`Remove ${name}?`)) return;
+  await deleteDoc(doc(db,"users",uid)); await loadUsers();
+};
+
+/* ══════════════════════════════════════════════════════════════════  BATCHES  */
+async function loadBatches() {
+  const usSnap=await getDocs(collection(db,"users"));
+  const anns=usSnap.docs.filter(d=>d.data().role!=="admin");
+  $("bAnnotator").innerHTML=`<option value="">-- Select Annotator --</option>`
+    +anns.map(d=>`<option value="${d.id}">${x(d.data().displayName)} — ${x(d.data().email)}</option>`).join("");
+  $("bListWrap").innerHTML=`<div class="loading">Loading…</div>`;
+  const snap=await getDocs(collection(db,"batches"));
+  if(snap.empty){$("bListWrap").innerHTML=`<div class="empty">No batches. Create one above.</div>`;return;}
+  let html=`<div class="batch-grid">`;
+  snap.docs.forEach(d=>{
+    const b=d.data(),done=b.completedCount||0,tot=b.imageCount||0,p=tot?Math.round(done/tot*100):0;
+    html+=`<div class="bcard ${p===100?"b-done":p>0?"b-part":""}">
+      <div class="bcard-top"><span class="bcard-name">${x(b.name)}</span>
+        <button class="tbtn tbtn-d" onclick="deleteBatch('${d.id}','${x(b.name)}')">Delete</button></div>
+      <div class="bcard-ann">👤 ${x(b.assignedToName||"Unassigned")}</div>
+      <div class="bcard-stats">${tot} images · ${done} annotated</div>
+      <div class="db-pb"><div class="db-pf" style="width:${p}%"></div></div>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <button class="tbtn" onclick="reassignBatch('${d.id}')">Reassign</button>
+        <button class="tbtn" onclick="viewBatch('${d.id}','${x(b.name)}')">View Images</button>
+      </div></div>`;
+  });
+  $("bListWrap").innerHTML=html+`</div>`;
+}
+window.previewFiles = ()=>{
+  const files=$("bImages").files; let html="";
+  for(let i=0;i<Math.min(files.length,14);i++){
+    const u=URL.createObjectURL(files[i]);
+    html+=`<div class="pthumb"><img src="${u}"><span>${files[i].name.slice(0,13)}</span></div>`;
+  }
+  if(files.length>14) html+=`<div class="pmore">+${files.length-14}</div>`;
+  $("imgPrev").innerHTML=html;
+};
+window.createBatch = async ()=>{
+  const name=$("bName").value.trim(),annId=$("bAnnotator").value,files=$("bImages").files;
+  if(!name) return stat("bStat","err","Enter a batch name.");
+  if(!annId) return stat("bStat","err","Select an annotator.");
+  if(!files.length) return stat("bStat","err","Select images to upload.");
+  const annSnap=await getDoc(doc(db,"users",annId));
+  const annName=annSnap.data().displayName;
+  const batchId="b_"+Date.now();
+  stat("bStat","","Uploading images…"); $("bUpBtn").disabled=true;
+  const imgRefs=[];
+  for(let i=0;i<files.length;i++){
+    const f=files[i],imgId=`img_${i}_${f.name.replace(/[^a-zA-Z0-9._-]/g,"_")}`;
+    const path=`batches/${batchId}/${imgId}`;
+    stat("bStat","",`Uploading ${i+1}/${files.length}: ${f.name}`);
+    await new Promise((res,rej)=>{ const t=uploadBytesResumable(SR(storage,path),f); t.on("state_changed",null,rej,res); });
+    imgRefs.push({id:imgId,name:f.name,url:await getDownloadURL(SR(storage,path)),path});
+  }
+  await setDoc(doc(db,"batches",batchId),{name,assignedTo:annId,assignedToName:annName,
+    imageCount:imgRefs.length,completedCount:0,createdAt:serverTimestamp(),createdBy:ME.uid});
+  const wb=writeBatch(db);
+  imgRefs.forEach(img=>wb.set(doc(db,"batches",batchId,"images",img.id),img));
+  await wb.commit();
+  stat("bStat","ok",`✓ Batch "${name}" created with ${imgRefs.length} images.`);
+  $("bName").value=""; $("bImages").value=""; $("imgPrev").innerHTML="";
+  $("bUpBtn").disabled=false; await loadBatches();
+};
+window.deleteBatch = async (batchId,name)=>{
+  if(!confirm(`Delete batch "${name}"? This removes all images and annotations.`)) return;
+  const is=await getDocs(collection(db,"batches",batchId,"images"));
+  for(const d of is.docs){ try{await deleteObject(SR(storage,d.data().path));}catch(_){} await deleteDoc(d.ref); }
+  const as=await getDocs(query(collection(db,"annotations"),where("batchId","==",batchId)));
+  const wb=writeBatch(db); as.docs.forEach(d=>wb.delete(d.ref)); await wb.commit();
+  await deleteDoc(doc(db,"batches",batchId)); await loadBatches();
+};
+window.reassignBatch = async batchId=>{
+  const snap=await getDocs(collection(db,"users"));
+  const anns=snap.docs.filter(d=>d.data().role!=="admin");
+  const opts=anns.map((d,i)=>`${i+1}: ${d.data().displayName}`).join("\n");
+  const c=prompt(`Reassign to:\n${opts}\n\nEnter number:`);
+  if(!c) return; const idx=parseInt(c)-1;
+  if(isNaN(idx)||idx<0||idx>=anns.length) return alert("Invalid.");
+  const ann=anns[idx];
+  await updateDoc(doc(db,"batches",batchId),{assignedTo:ann.id,assignedToName:ann.data().displayName});
+  await loadBatches();
+};
+window.viewBatch = async (batchId,name)=>{
+  goPage("pgImages"); $("imgPageTitle").textContent=`Images — ${name}`;
+  $("imgGrid").innerHTML=`<div class="loading">Loading…</div>`;
+  const snap=await getDocs(collection(db,"batches",batchId,"images"));
+  let html="";
+  for(const d of snap.docs){
+    const img=d.data();
+    const aQ=await getDocs(query(collection(db,"annotations"),where("imageId","==",img.id)));
+    html+=`<div class="igcard ${!aQ.empty?"ig-done":""}">
+      <div class="igcard-img"><img src="${img.url}" loading="lazy">
+        ${!aQ.empty?`<div class="ig-badge">✓</div>`:""}</div>
+      <div class="igcard-name">${x(img.name)}</div></div>`;
+  }
+  $("imgGrid").innerHTML=html||`<div class="empty">No images.</div>`;
+};
+
+/* ══════════════════════════════════════════════════════════════════  SCHEMA EDITOR  */
+async function loadSchema(){ await getSchema(); renderSchema(); }
+function renderSchema(){
+  let cH="",qH="";
+  SCHEMA.categories.forEach((cat,ci)=>{
+    cH+=`<div class="sblock">
+      <div class="sblock-hd">
+        <input class="sinput f1" value="${x(cat.label)}" oninput="SCHEMA.categories[${ci}].label=this.value" placeholder="Category name">
+        <label class="sreq"><input type="checkbox" ${cat.required?"checked":""} onchange="SCHEMA.categories[${ci}].required=this.checked"> Required</label>
+        <button class="sbdel" onclick="rmCat(${ci})">✕ Remove</button>
+      </div>
+      <div class="sopts">
+        ${cat.options.map((o,oi)=>`<div class="sopt-row">
+          <span class="sopt-pill">${x(o)}</span>
+          <input class="sinput sopt-i" value="${x(o)}" oninput="SCHEMA.categories[${ci}].options[${oi}]=this.value">
+          <button class="sbx" onclick="rmOpt(${ci},${oi})">×</button>
+        </div>`).join("")}
+        <button class="sbadd" onclick="addOpt(${ci})">+ Add Option</button>
+      </div></div>`;
+  });
+  SCHEMA.questions.forEach((q,qi)=>{
+    qH+=`<div class="sblock">
+      <div class="sblock-hd">
+        <input class="sinput f1" value="${x(q.label)}" oninput="SCHEMA.questions[${qi}].label=this.value" placeholder="Question text">
+        <select class="sinput" style="width:90px" onchange="SCHEMA.questions[${qi}].type=this.value">
+          <option value="yesno" ${q.type==="yesno"?"selected":""}>Yes/No</option>
+          <option value="text"  ${q.type==="text"?"selected":""}>Text</option>
+        </select>
+        <label class="sreq"><input type="checkbox" ${q.required?"checked":""} onchange="SCHEMA.questions[${qi}].required=this.checked"> Req</label>
+        <button class="sbdel" onclick="rmQ(${qi})">✕</button>
+      </div></div>`;
+  });
+  $("catEditor").innerHTML=cH||`<div class="empty">No categories.</div>`;
+  $("qEditor").innerHTML=qH||`<div class="empty">No questions.</div>`;
+}
+window.addCat=()=>{SCHEMA.categories.push({id:"cat_"+Date.now(),label:"New Category",required:false,options:["Option A","Option B"]});renderSchema();};
+window.addQ  =()=>{SCHEMA.questions.push({id:"q_"+Date.now(),label:"New question?",type:"yesno",required:false});renderSchema();};
+window.rmCat =(i)=>{SCHEMA.categories.splice(i,1);renderSchema();};
+window.rmQ   =(i)=>{SCHEMA.questions.splice(i,1);renderSchema();};
+window.rmOpt =(ci,oi)=>{SCHEMA.categories[ci].options.splice(oi,1);renderSchema();};
+window.addOpt=(ci)=>{SCHEMA.categories[ci].options.push("New Option");renderSchema();};
+window.saveSchema=async()=>{await setDoc(doc(db,"config","schema"),SCHEMA);stat("sStat","ok","✓ Schema saved.");};
+window.resetSchema=async()=>{ if(!confirm("Reset to defaults?")) return;
+  SCHEMA=JSON.parse(JSON.stringify(DEFAULT_SCHEMA));
+  await setDoc(doc(db,"config","schema"),SCHEMA); renderSchema(); stat("sStat","ok","Reset."); };
+
+/* ══════════════════════════════════════════════════════════════════  RESULTS  */
+async function loadResults(){
+  $("resultsWrap").innerHTML=`<div class="loading">Loading…</div>`;
+  const schema=await getSchema(), snap=await getDocs(collection(db,"annotations"));
+  if(snap.empty){$("resultsWrap").innerHTML=`<div class="empty">No annotations yet.</div>`;return;}
+  const cols=["Batch","Image","Annotator",...schema.categories.map(c=>c.label),
+    ...schema.questions.map(q=>q.label.slice(0,24)),"Notes"];
+  const hRow=cols.map(h=>`<th>${h}</th>`).join("");
+  let rows="";
+  snap.docs.forEach(d=>{
+    const a=d.data();
+    let cells=`<td>${x(a.batchName||"—")}</td><td>${x(a.imageName||"—")}</td><td>${x(a.annotatorName||"—")}</td>`;
+    schema.categories.forEach(c=>cells+=`<td>${x(a[c.id]||"—")}</td>`);
+    schema.questions.forEach(q=>cells+=`<td>${x(a[q.id]||"—")}</td>`);
+    cells+=`<td class="td-m">${x(a.notes||"")}</td>`;
+    rows+=`<tr>${cells}</tr>`;
+  });
+  $("resultsWrap").innerHTML=`<table class="dtable"><thead><tr>${hRow}</tr></thead><tbody>${rows}</tbody></table>`;
+  $("rCount").textContent=`${snap.size} annotations`;
+}
+window.exportJSON=async()=>{
+  const snap=await getDocs(collection(db,"annotations"));
+  dl("hensense_annotations.json",JSON.stringify(snap.docs.map(d=>({id:d.id,...d.data()})),null,2));
+};
+window.exportCSV=async()=>{
+  const schema=await getSchema(),snap=await getDocs(collection(db,"annotations"));
+  if(snap.empty) return alert("No annotations.");
+  const cols=["batch","image","annotator",...schema.categories.map(c=>c.id),...schema.questions.map(q=>q.id),"notes"];
+  const rows=snap.docs.map(d=>{const a=d.data();return cols.map(c=>JSON.stringify(a[c]||"")).join(",");});
+  dl("hensense_annotations.csv",[cols.join(","),...rows].join("\n"));
+};
+
+/* ══════════════════════════════════════════════════════════════════  MY BATCHES  */
+async function loadMyBatches(){
+  $("myBatches").innerHTML=`<div class="loading">Loading…</div>`;
+  const snap=await getDocs(query(collection(db,"batches"),where("assignedTo","==",ME.uid)));
+  if(snap.empty){
+    $("myBatches").innerHTML=`<div class="empty-hero">
+      <div class="eh-icon">🐔</div><div class="eh-title">No batches assigned yet</div>
+      <div class="eh-sub">Your admin will assign a batch of chicken crops to annotate.</div></div>`;
+    return;
+  }
+  let html=`<div class="batch-grid">`;
+  snap.docs.forEach(d=>{
+    const b=d.data(),done=b.completedCount||0,tot=b.imageCount||0,p=tot?Math.round(done/tot*100):0;
+    html+=`<div class="bcard ${p===100?"b-done":""}" onclick="openBatch('${d.id}')">
+      <div class="bcard-name">${x(b.name)}</div>
+      <div class="bcard-stats">${tot} images · ${done} labeled</div>
+      <div class="db-pb"><div class="db-pf" style="width:${p}%"></div></div>
+      <div class="bcard-cta">${p===100?"✓ Complete — tap to review":"Annotate →"}</div></div>`;
+  });
+  $("myBatches").innerHTML=html+`</div>`;
+}
+
+/* ══════════════════════════════════════════════════════════════════  ANNOTATE  */
+window.openBatch = async batchId=>{
+  goPage("pgAnnotate");
+  $("annLoading").style.display="flex"; $("annMain").style.display="none";
+  const bDoc=await getDoc(doc(db,"batches",batchId));
+  BATCH={...bDoc.data(),id:batchId};
+  const iSnap=await getDocs(collection(db,"batches",batchId,"images"));
+  IMAGES=iSnap.docs.map(d=>d.data()).sort((a,b)=>a.name.localeCompare(b.name));
+  await getSchema();
+  const aSnap=await getDocs(query(collection(db,"annotations"),
+    where("batchId","==",batchId),where("annotatorId","==",ME.uid)));
+  ANNS={}; aSnap.docs.forEach(d=>{ANNS[d.data().imageId]={...d.data(),_id:d.id};});
+  IDX=0;
+  for(let i=0;i<IMAGES.length;i++){if(!ANNS[IMAGES[i].id]){IDX=i;break;}if(i===IMAGES.length-1)IDX=0;}
+  $("annBatchTitle").textContent=BATCH.name;
+  buildPanel();
+  $("annLoading").style.display="none"; $("annMain").style.display="flex";
+  showImg();
+};
+
+function buildPanel(){
+  let h="";
+  SCHEMA.categories.forEach(cat=>{
+    h+=`<div class="ann-sec">
+      <div class="ann-sl">${x(cat.label)}${cat.required?` <span class="req-star">*</span>`:""}</div>
+      <div class="opt-wrap" id="ow_${cat.id}">
+        ${cat.options.map(o=>`<button class="opt" data-f="${cat.id}" data-v="${x(o)}"
+          onclick="pick('${cat.id}','${x(o)}',this)">${x(o)}</button>`).join("")}
+      </div></div>`;
+  });
+  SCHEMA.questions.forEach(q=>{
+    if(q.type==="yesno"){
+      h+=`<div class="ann-sec">
+        <div class="ann-sl">${x(q.label)}${q.required?` <span class="req-star">*</span>`:""}</div>
+        <div class="opt-wrap opt-yn" id="ow_${q.id}">
+          <button class="opt opt-yes" data-f="${q.id}" data-v="Yes" onclick="pick('${q.id}','Yes',this)">Yes</button>
+          <button class="opt opt-no"  data-f="${q.id}" data-v="No"  onclick="pick('${q.id}','No',this)">No</button>
+        </div></div>`;
+    } else {
+      h+=`<div class="ann-sec">
+        <div class="ann-sl">${x(q.label)}</div>
+        <textarea class="ann-ta" id="ta_${q.id}" placeholder="Type answer…"
+          oninput="CUR['${q.id}']=this.value"></textarea></div>`;
+    }
+  });
+  h+=`<div class="ann-sec">
+    <div class="ann-sl">Notes <span class="opt-note">(optional)</span></div>
+    <textarea class="ann-ta" id="annNotes" placeholder="Additional observations…"></textarea>
+  </div>`;
+  $("labelPanel").innerHTML=h;
+}
+
+function showImg(){
+  if(!IMAGES.length) return;
+  const img=IMAGES[IDX],done=Object.keys(ANNS).length,tot=IMAGES.length,p=Math.round(done/tot*100);
+  $("annCounter").textContent=`${IDX+1} / ${tot}`;
+  $("annImgName").textContent=img.name;
+  $("annPct").textContent=p+"%";
+  $("annProgFill").style.width=p+"%";
+  $("annImgLoading").style.display="flex"; $("annImg").style.opacity="0";
+  $("annImg").src=img.url;
+  $("annImg").onload=()=>{$("annImgLoading").style.display="none";$("annImg").style.opacity="1";};
+  let th="";
+  IMAGES.forEach((im,i)=>{
+    th+=`<div class="thumb ${ANNS[im.id]?"t-done":""} ${i===IDX?"t-act":""}"
+      onclick="jumpTo(${i})" title="${x(im.name)}">
+      <img src="${im.url}" loading="lazy">
+      ${ANNS[im.id]?`<div class="t-chk">✓</div>`:""}</div>`;
+  });
+  $("thumbs").innerHTML=th;
+  const aT=$("thumbs").querySelector(".t-act");
+  if(aT) aT.scrollIntoView({block:"nearest",inline:"center",behavior:"smooth"});
+  CUR=ANNS[img.id]?{...ANNS[img.id]}:{};
+  restoreFields();
+}
+
+function restoreFields(){
+  document.querySelectorAll(".opt").forEach(b=>b.classList.remove("selected","sel-yes","sel-no"));
+  for(const [f,v] of Object.entries(CUR)){
+    if(f.startsWith("_")) continue;
+    const btn=document.querySelector(`.opt[data-f="${f}"][data-v="${v}"]`);
+    if(btn){btn.classList.add("selected");if(v==="Yes")btn.classList.add("sel-yes");if(v==="No")btn.classList.add("sel-no");}
+    const ta=$("ta_"+f); if(ta) ta.value=v;
+  }
+  if($("annNotes")) $("annNotes").value=CUR.notes||"";
+}
+
+window.pick=(f,v,btn)=>{
+  document.querySelectorAll(`.opt[data-f="${f}"]`).forEach(b=>b.classList.remove("selected","sel-yes","sel-no"));
+  btn.classList.add("selected");
+  if(v==="Yes") btn.classList.add("sel-yes");
+  if(v==="No")  btn.classList.add("sel-no");
+  CUR[f]=v;
+};
+
+window.saveAnn = async (andNext=false)=>{
+  const img=IMAGES[IDX];
+  for(const cat of SCHEMA.categories) if(cat.required&&!CUR[cat.id]) return stat("saveStat","err",`"${cat.label}" is required.`);
+  for(const q   of SCHEMA.questions)  if(q.required&&!CUR[q.id])    return stat("saveStat","err",`"${q.label}" is required.`);
+  CUR.notes=$("annNotes")?.value||"";
+  const docId=CUR._id||`${BATCH.id}_${img.id}_${ME.uid}`;
+  const ann={...CUR,batchId:BATCH.id,batchName:BATCH.name,
+    imageId:img.id,imageName:img.name,imageUrl:img.url,
+    annotatorId:ME.uid,annotatorName:PROFILE.displayName,updatedAt:serverTimestamp()};
+  delete ann._id;
+  await setDoc(doc(db,"annotations",docId),ann);
+  ANNS[img.id]={...ann,_id:docId};
+  await updateDoc(doc(db,"batches",BATCH.id),{completedCount:Object.keys(ANNS).length});
+  stat("saveStat","ok","Saved!"); setTimeout(()=>stat("saveStat","",""),1200);
+  showImg();
+  if(andNext&&IDX<IMAGES.length-1){IDX++;showImg();}
+};
+
+window.jumpTo =(i)=>{IDX=i;showImg();stat("saveStat","","");};
+window.prevImg=()=>{if(IDX>0){IDX--;showImg();}};
+window.nextImg=()=>{if(IDX<IMAGES.length-1){IDX++;showImg();}};
+
+document.addEventListener("keydown",e=>{
+  if(!$("pgAnnotate")||$("pgAnnotate").style.display==="none") return;
+  if(["INPUT","TEXTAREA","SELECT"].includes(e.target.tagName)) return;
+  if(e.key==="ArrowRight"||e.key==="d") nextImg();
+  else if(e.key==="ArrowLeft"||e.key==="a") prevImg();
+  else if(e.key==="Enter"||e.key==="s"){e.preventDefault();saveAnn(true);}
+});
+
+/* ══════════════════════════════════════════════════════════════════  UTILS  */
+function $(id){return document.getElementById(id);}
+function x(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function dl(name,content){const a=document.createElement("a");a.href="data:application/octet-stream;charset=utf-8,"+encodeURIComponent(content);a.download=name;a.click();}
+function stat(id,type,msg){const el=$(id);if(!el)return;el.textContent=msg;el.className="status"+(type?" s-"+type:"");}
+window.SCHEMA=SCHEMA;
+</script>
+
+<style>
+:root{
+  --bg:#080b0f;--s1:#0d1117;--s2:#161c24;--s3:#1e2630;
+  --bd:#2a3340;--bd2:#374151;
+  --acc:#f59e0b;--grn:#22c55e;--red:#ef4444;--blu:#60a5fa;
+  --txt:#f1f5f9;--txt2:#cbd5e1;--mut:#64748b;
+  --font:"Sora",sans-serif;--mono:"IBM Plex Mono",monospace;
+  --r:8px;--r2:12px;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+html,body{height:100%;overflow:hidden;}
+body{font-family:var(--font);background:var(--bg);color:var(--txt);font-size:14px;line-height:1.5;}
+
+/* LOGIN */
+#loginPage{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;
+  background:radial-gradient(ellipse 60% 50% at 20% 60%,#1a1200 0%,var(--bg) 70%);}
+.lbox{width:100%;max-width:400px;background:var(--s2);border:1px solid var(--bd);
+  border-radius:18px;padding:40px 36px;box-shadow:0 32px 80px rgba(0,0,0,.7);}
+.lbox-logo{font-family:var(--mono);font-size:11px;color:var(--acc);letter-spacing:.2em;margin-bottom:4px;}
+.lbox-title{font-size:24px;font-weight:700;margin-bottom:28px;}
+.lbox-title span{color:var(--acc);}
+.fi{margin-bottom:16px;}
+.fi label{display:block;font-size:11px;font-weight:600;color:var(--mut);
+  text-transform:uppercase;letter-spacing:.08em;margin-bottom:5px;}
+.fi input{width:100%;background:var(--s1);border:1px solid var(--bd);
+  border-radius:var(--r);padding:10px 14px;color:var(--txt);
+  font-family:var(--font);font-size:14px;outline:none;transition:border .15s;}
+.fi input:focus{border-color:var(--acc);}
+.lbtn{width:100%;margin-top:4px;background:var(--acc);color:#08090a;border:none;
+  border-radius:var(--r);padding:12px 0;font-family:var(--font);font-size:14px;
+  font-weight:700;cursor:pointer;transition:opacity .15s;}
+.lbtn:hover{opacity:.88;}.lbtn:disabled{opacity:.5;cursor:default;}
+
+/* APP LAYOUT */
+#appWrap{display:none;height:100vh;width:100vw;flex-direction:row;}
+#sidebar{width:224px;flex-shrink:0;display:flex;flex-direction:column;
+  background:var(--s1);border-right:1px solid var(--bd);height:100vh;overflow-y:auto;
+  transition:transform .25s cubic-bezier(.4,0,.2,1);}
+.sb-brand{padding:22px 18px 14px;border-bottom:1px solid var(--bd);}
+.sb-logo{font-family:var(--mono);font-size:10px;color:var(--acc);letter-spacing:.2em;}
+.sb-name{font-size:17px;font-weight:700;margin-top:2px;}
+.sb-user{padding:12px 18px;background:var(--s2);border-bottom:1px solid var(--bd);}
+.sb-uname{font-weight:600;font-size:13px;}
+.sb-urole{font-family:var(--mono);font-size:10px;color:var(--acc);margin-top:2px;}
+.sb-sec{padding:12px 0 4px;}
+.sb-sl{font-size:9px;font-weight:700;color:var(--mut);letter-spacing:.14em;
+  text-transform:uppercase;padding:0 18px 6px;}
+.nav-item{display:flex;align-items:center;gap:10px;width:100%;padding:10px 18px;
+  background:none;border:none;color:var(--txt2);font-family:var(--font);font-size:13px;
+  font-weight:500;cursor:pointer;text-align:left;transition:background .12s,color .12s;}
+.nav-item:hover{background:var(--s2);color:var(--txt);}
+.nav-item.active{background:rgba(245,158,11,.08);color:var(--acc);
+  border-left:3px solid var(--acc);padding-left:15px;}
+.nav-item .ni{font-size:15px;width:20px;text-align:center;}
+.sb-logout{margin-top:auto;padding:14px 18px;border-top:1px solid var(--bd);}
+.logout-btn{width:100%;background:none;border:1px solid var(--bd2);
+  border-radius:var(--r);padding:8px;color:var(--mut);font-family:var(--font);
+  font-size:12px;cursor:pointer;transition:border-color .15s,color .15s;}
+.logout-btn:hover{border-color:var(--red);color:var(--red);}
+
+/* MAIN */
+#main{flex:1;overflow:hidden;display:flex;flex-direction:column;}
+.mob-bar{display:none;align-items:center;gap:10px;background:var(--s1);
+  border-bottom:1px solid var(--bd);padding:11px 14px;flex-shrink:0;}
+.mob-bar .mob-name{flex:1;font-weight:700;font-size:15px;}
+.hbg{background:none;border:none;color:var(--txt);font-size:22px;cursor:pointer;padding:2px;}
+.main-scroll{flex:1;overflow-y:auto;}
+.page{display:none;padding:28px;max-width:1080px;margin:0 auto;}
+.pg-title{font-size:22px;font-weight:700;margin-bottom:4px;}
+.pg-sub{color:var(--mut);font-size:13px;margin-bottom:24px;}
+#overlay{display:none;position:fixed;inset:0;z-index:199;background:rgba(0,0,0,.55);}
+#overlay.show{display:block;}
+
+/* STATS */
+.stat-row{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:24px;}
+.stat{background:var(--s2);border:1px solid var(--bd);border-radius:var(--r2);padding:20px 18px;}
+.stat-v{font-size:30px;font-weight:700;font-family:var(--mono);color:var(--acc);}
+.stat-l{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.08em;margin-top:2px;}
+
+/* CARDS */
+.scard{background:var(--s2);border:1px solid var(--bd);border-radius:var(--r2);padding:20px;margin-bottom:18px;}
+.scard-title{font-size:14px;font-weight:700;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--bd);}
+
+/* FORMS */
+.form-row{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-bottom:14px;}
+.fc{display:flex;flex-direction:column;gap:5px;flex:1;min-width:160px;}
+.fc label{font-size:11px;font-weight:600;color:var(--mut);letter-spacing:.06em;text-transform:uppercase;}
+.fc input,.fc select{background:var(--s1);border:1px solid var(--bd);
+  border-radius:var(--r);padding:8px 12px;color:var(--txt);font-family:var(--font);font-size:13px;outline:none;}
+.fc input:focus,.fc select:focus{border-color:var(--acc);}
+.btn{background:var(--acc);color:#08090a;border:none;border-radius:var(--r);
+  padding:9px 20px;font-family:var(--font);font-size:13px;font-weight:700;
+  cursor:pointer;transition:opacity .15s;white-space:nowrap;}
+.btn:hover{opacity:.85;}.btn:disabled{opacity:.5;cursor:default;}
+.btn-sec{background:none;border:1px solid var(--bd2);color:var(--txt2);}
+.btn-sec:hover{border-color:var(--acc);color:var(--acc);}
+.tbtn{background:none;border:1px solid var(--bd);color:var(--txt2);border-radius:6px;
+  padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;font-family:var(--font);transition:all .12s;}
+.tbtn:hover{border-color:var(--acc);color:var(--acc);}
+.tbtn-d{border-color:transparent;color:var(--mut);}
+.tbtn-d:hover{border-color:var(--red);color:var(--red);}
+
+/* TABLES */
+.dtable{width:100%;border-collapse:collapse;font-size:13px;}
+.dtable th{background:var(--s1);padding:9px 12px;text-align:left;font-size:10px;color:var(--mut);
+  text-transform:uppercase;letter-spacing:.09em;border-bottom:1px solid var(--bd);white-space:nowrap;}
+.dtable td{padding:9px 12px;border-bottom:1px solid var(--bd);}
+.dtable tr:hover td{background:rgba(255,255,255,.02);}
+.dtable-wrap{overflow-x:auto;border:1px solid var(--bd);border-radius:var(--r2);}
+.td-m{color:var(--mut);}
+.chip{padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;}
+.ch-a{background:rgba(245,158,11,.12);color:var(--acc);}
+.ch-u{background:rgba(96,165,250,.12);color:var(--blu);}
+
+/* STATUS */
+.status{font-size:12px;margin-top:6px;min-height:18px;}
+.s-ok{color:var(--grn);}.s-err{color:var(--red);}
+
+/* BATCH CARDS */
+.batch-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;}
+.bcard{background:var(--s2);border:1px solid var(--bd);border-radius:var(--r2);
+  padding:16px;cursor:pointer;transition:border-color .15s,transform .12s;}
+.bcard:hover{border-color:var(--acc);transform:translateY(-1px);}
+.bcard.b-done{border-color:var(--grn);}.bcard.b-part{border-color:var(--bd2);}
+.bcard-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;}
+.bcard-name{font-weight:700;font-size:14px;flex:1;}
+.bcard-ann{font-size:12px;color:var(--mut);margin-bottom:4px;}
+.bcard-stats{font-size:12px;color:var(--mut);margin-bottom:8px;}
+.bcard-cta{font-size:12px;color:var(--acc);font-weight:600;margin-top:8px;}
+.db-pb{height:3px;background:var(--s3);border-radius:2px;}
+.db-pf{height:3px;background:var(--acc);border-radius:2px;transition:width .4s;}
+.dash-batch{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:14px;margin-bottom:10px;}
+.db-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;}
+.db-name{font-weight:600;}.db-ann{font-size:12px;color:var(--mut);}
+.db-meta{font-size:11px;color:var(--mut);margin-top:4px;}
+
+/* IMAGE UPLOAD PREVIEW */
+.img-prev-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;}
+.pthumb{display:flex;flex-direction:column;align-items:center;gap:3px;width:64px;}
+.pthumb img{width:64px;height:48px;object-fit:cover;border-radius:5px;border:1px solid var(--bd);}
+.pthumb span{font-size:9px;color:var(--mut);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;}
+.pmore{width:64px;height:48px;background:var(--s1);border-radius:5px;
+  display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--mut);}
+
+/* IMAGE GALLERY */
+.ig-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px;}
+.igcard{background:var(--s2);border:1px solid var(--bd);border-radius:var(--r);overflow:hidden;}
+.igcard.ig-done{border-color:var(--grn);}
+.igcard-img{position:relative;aspect-ratio:4/3;overflow:hidden;}
+.igcard-img img{width:100%;height:100%;object-fit:cover;}
+.ig-badge{position:absolute;top:4px;right:4px;background:var(--grn);border-radius:50%;
+  width:18px;height:18px;display:flex;align-items:center;justify-content:center;font-size:10px;}
+.igcard-name{padding:6px 8px;font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+
+/* SCHEMA EDITOR */
+.schema-cols{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:16px;}
+.sblock{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:14px;margin-bottom:10px;}
+.sblock-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;}
+.sinput{background:var(--bg);border:1px solid var(--bd2);border-radius:6px;
+  padding:6px 10px;color:var(--txt);font-family:var(--font);font-size:13px;outline:none;}
+.sinput:focus{border-color:var(--acc);}.f1{flex:1;min-width:100px;}
+.sreq{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--mut);
+  white-space:nowrap;cursor:pointer;} .sreq input{accent-color:var(--acc);}
+.sbdel{background:none;border:none;color:var(--mut);font-size:12px;cursor:pointer;
+  padding:4px 8px;border-radius:5px;white-space:nowrap;transition:color .12s;}
+.sbdel:hover{color:var(--red);}
+.sopts{padding-top:4px;}
+.sopt-row{display:flex;align-items:center;gap:6px;margin-bottom:6px;}
+.sopt-pill{background:var(--s2);border:1px solid var(--bd);border-radius:4px;
+  padding:2px 8px;font-size:11px;color:var(--mut);white-space:nowrap;}
+.sopt-i{flex:1;font-size:12px;padding:4px 8px;}
+.sbx{background:none;border:none;color:var(--mut);font-size:14px;cursor:pointer;
+  padding:2px 4px;transition:color .12s;}.sbx:hover{color:var(--red);}
+.sbadd{background:none;border:1px dashed var(--bd2);border-radius:5px;padding:4px 12px;
+  color:var(--mut);font-size:12px;cursor:pointer;transition:all .12s;margin-top:4px;font-family:var(--font);}
+.sbadd:hover{border-color:var(--acc);color:var(--acc);}
+.schema-acts{display:flex;gap:10px;margin-bottom:4px;}
+
+/* ANNOTATE PAGE */
+#pgAnnotate{display:none;height:100%;flex-direction:column;overflow:hidden;}
+.ann-topbar{background:var(--s1);border-bottom:1px solid var(--bd);
+  padding:9px 14px;display:flex;align-items:center;gap:10px;flex-shrink:0;}
+.ann-back{background:none;border:none;color:var(--mut);font-size:13px;
+  cursor:pointer;font-family:var(--font);padding:2px 0;display:flex;align-items:center;gap:4px;white-space:nowrap;}
+.ann-back:hover{color:var(--txt);}
+.ann-btitle{font-weight:700;font-size:14px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.ann-prog{display:flex;align-items:center;gap:7px;flex-shrink:0;}
+.ann-pct-t{font-family:var(--mono);font-size:11px;color:var(--mut);}
+.ann-pb{width:80px;height:3px;background:var(--s3);border-radius:2px;}
+.ann-pf{height:3px;background:var(--acc);border-radius:2px;transition:width .4s;}
+.ann-ctr{font-family:var(--mono);font-size:11px;color:var(--mut);}
+#annLoading{flex:1;display:flex;align-items:center;justify-content:center;font-size:13px;color:var(--mut);}
+#annMain{display:none;flex:1;overflow:hidden;min-height:0;}
+
+/* Thumbs */
+.thumb-strip{width:76px;flex-shrink:0;background:var(--s1);border-right:1px solid var(--bd);
+  overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:4px;padding:6px;}
+.thumb{width:64px;height:50px;border-radius:6px;border:2px solid var(--bd);
+  overflow:hidden;cursor:pointer;position:relative;flex-shrink:0;transition:border-color .15s;}
+.thumb img{width:100%;height:100%;object-fit:cover;}
+.thumb.t-act{border-color:var(--acc);}.thumb.t-done{border-color:var(--grn);}
+.t-chk{position:absolute;bottom:2px;right:2px;background:var(--grn);border-radius:50%;
+  width:13px;height:13px;display:flex;align-items:center;justify-content:center;font-size:7px;}
+
+/* Image area */
+.img-area{flex:1;display:flex;flex-direction:column;background:#040507;min-width:0;}
+.img-wrap{flex:1;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;}
+#annImg{max-width:100%;max-height:100%;object-fit:contain;transition:opacity .2s;}
+#annImgLoading{position:absolute;inset:0;display:flex;align-items:center;
+  justify-content:center;background:#040507;color:var(--mut);font-size:13px;}
+.img-nav{background:var(--s1);border-top:1px solid var(--bd);
+  padding:8px 12px;display:flex;align-items:center;gap:8px;flex-shrink:0;}
+.img-nav .img-fn{flex:1;font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.nav-arr{background:var(--s2);border:1px solid var(--bd);border-radius:6px;
+  padding:5px 12px;color:var(--txt2);font-size:13px;cursor:pointer;transition:all .12s;}
+.nav-arr:hover{border-color:var(--acc);color:var(--acc);}
+
+/* Label panel */
+.label-panel{width:290px;flex-shrink:0;background:var(--s2);
+  border-left:1px solid var(--bd);display:flex;flex-direction:column;min-height:0;}
+.lp-scroll{flex:1;overflow-y:auto;padding:14px;min-height:0;}
+.ann-sec{margin-bottom:16px;}
+.ann-sl{font-size:10px;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.1em;margin-bottom:8px;}
+.req-star{color:var(--red);}.opt-note{font-weight:400;text-transform:none;letter-spacing:0;}
+.opt-wrap{display:grid;grid-template-columns:1fr 1fr;gap:5px;}
+.opt-yn{grid-template-columns:1fr 1fr;}
+.opt{padding:7px 6px;border-radius:7px;border:1px solid var(--bd);background:var(--s1);
+  color:var(--txt2);font-size:12px;font-weight:500;font-family:var(--font);cursor:pointer;text-align:center;transition:all .12s;}
+.opt:hover{border-color:var(--acc);color:var(--txt);}
+.opt.selected{background:rgba(245,158,11,.12);border-color:var(--acc);color:var(--acc);font-weight:700;}
+.opt.sel-yes{background:rgba(34,197,94,.12);border-color:var(--grn);color:var(--grn);}
+.opt.sel-no{background:rgba(239,68,68,.12);border-color:var(--red);color:var(--red);}
+.opt-yes{border-color:rgba(34,197,94,.3);}.opt-no{border-color:rgba(239,68,68,.3);}
+.ann-ta{width:100%;background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);
+  padding:8px 10px;color:var(--txt);font-family:var(--font);font-size:13px;resize:vertical;min-height:58px;outline:none;}
+.ann-ta:focus{border-color:var(--acc);}
+.lp-actions{padding:12px 14px;border-top:1px solid var(--bd);flex-shrink:0;}
+.btn-sn{width:100%;background:var(--acc);color:#08090a;border:none;border-radius:var(--r);
+  padding:12px;font-family:var(--font);font-size:14px;font-weight:700;cursor:pointer;transition:opacity .15s;}
+.btn-sn:hover{opacity:.88;}
+.btn-so{width:100%;margin-top:6px;background:none;border:1px solid var(--bd2);border-radius:var(--r);
+  padding:8px;color:var(--txt2);font-family:var(--font);font-size:12px;font-weight:600;cursor:pointer;transition:all .12s;}
+.btn-so:hover{border-color:var(--grn);color:var(--grn);}
+.kb-hint{font-size:10px;color:var(--mut);text-align:center;margin-top:6px;font-family:var(--mono);}
+
+/* MISC */
+.empty{color:var(--mut);font-size:13px;padding:16px 0;}
+.loading{color:var(--mut);font-size:13px;padding:10px 0;}
+.empty-hero{text-align:center;padding:60px 20px;background:var(--s2);
+  border:1px solid var(--bd);border-radius:var(--r2);}
+.eh-icon{font-size:48px;margin-bottom:12px;}.eh-title{font-size:18px;font-weight:700;margin-bottom:6px;}
+.eh-sub{color:var(--mut);font-size:13px;}
+.results-bar{display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap;}
+.r-count{font-family:var(--mono);font-size:12px;color:var(--mut);}
+
+/* MOBILE */
+@media(max-width:768px){
+  .mob-bar{display:flex!important;}
+  #sidebar{position:fixed;top:0;left:0;bottom:0;z-index:200;
+    transform:translateX(-100%);box-shadow:6px 0 32px rgba(0,0,0,.7);}
+  #sidebar.open{transform:translateX(0);}
+  #appWrap{flex-direction:column;}
+  #main{height:calc(100vh - 50px);}
+  .page{padding:16px;}
+  .stat-row{grid-template-columns:1fr 1fr;}
+  .schema-cols{grid-template-columns:1fr;}
+  #annMain{flex-direction:column;}
+  .thumb-strip{width:100%;height:70px;flex-direction:row;border-right:none;
+    border-bottom:1px solid var(--bd);overflow-x:auto;overflow-y:hidden;padding:6px;}
+  .thumb{width:54px;height:54px;flex-shrink:0;}
+  .img-area{flex:0 0 200px;}
+  .label-panel{width:100%;flex:1;border-left:none;border-top:1px solid var(--bd);min-height:0;}
+  .opt-wrap{grid-template-columns:repeat(3,1fr);}
+}
+@media(max-width:480px){
+  .lbox{padding:28px 18px;}
+  .stat-row{grid-template-columns:1fr 1fr;}
+  .batch-grid{grid-template-columns:1fr;}
+  .opt-wrap{grid-template-columns:1fr 1fr;}
+}
+</style>
+</head>
+<body>
+
+<!-- LOGIN -->
+<div id="loginPage">
+  <div class="lbox">
+    <div class="lbox-logo">HENSENSE</div>
+    <div class="lbox-title">Behaviour<br><span>Annotation Platform</span></div>
+    <div class="fi"><label>Email address</label>
+      <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="email"
+        onkeydown="if(event.key==='Enter')doLogin()"></div>
+    <div class="fi"><label>Password</label>
+      <input id="loginPass" type="password" placeholder="••••••••" autocomplete="current-password"
+        onkeydown="if(event.key==='Enter')doLogin()"></div>
+    <button id="loginBtn" class="lbtn" onclick="doLogin()">Sign In</button>
+    <div id="loginStat" class="status" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<!-- APP -->
+<div id="appWrap">
+  <!-- Sidebar -->
+  <div id="sidebar">
+    <div class="sb-brand"><div class="sb-logo">HENSENSE</div><div class="sb-name">Behaviour Hub</div></div>
+    <div class="sb-user"><div class="sb-uname" id="sideUserName">—</div><div class="sb-urole" id="sideUserRole">—</div></div>
+    <div class="sb-sec">
+      <div class="sb-sl">Annotate</div>
+      <button class="nav-item" data-page="pgMyBatches" onclick="goPage('pgMyBatches')"><span class="ni">🐔</span> My Batches</button>
+    </div>
+    <div class="sb-sec admin-only" style="display:none">
+      <div class="sb-sl">Admin</div>
+      <button class="nav-item" data-page="pgDash"    onclick="goPage('pgDash')">   <span class="ni">📊</span> Dashboard</button>
+      <button class="nav-item" data-page="pgUsers"   onclick="goPage('pgUsers')">  <span class="ni">👥</span> Users</button>
+      <button class="nav-item" data-page="pgBatches" onclick="goPage('pgBatches')"><span class="ni">📁</span> Batches</button>
+      <button class="nav-item" data-page="pgSchema"  onclick="goPage('pgSchema')"> <span class="ni">⚙️</span> Parameters</button>
+      <button class="nav-item" data-page="pgResults" onclick="goPage('pgResults')"><span class="ni">📥</span> Results</button>
+    </div>
+    <div class="sb-logout"><button class="logout-btn" onclick="doLogout()">Sign Out</button></div>
+  </div>
+  <div id="overlay" onclick="closeSidebar()"></div>
+
+  <!-- Main -->
+  <div id="main">
+    <div class="mob-bar" style="display:none">
+      <button class="hbg" onclick="openSidebar()">☰</button>
+      <span class="mob-name">HenSense</span>
+    </div>
+    <div class="main-scroll">
+
+      <!-- MY BATCHES -->
+      <div id="pgMyBatches" class="page">
+        <div class="pg-title">My Batches</div>
+        <div class="pg-sub">Tap a batch to start annotating. Progress auto-saves after every image.</div>
+        <div id="myBatches"><div class="loading">Loading…</div></div>
+      </div>
+
+      <!-- DASHBOARD -->
+      <div id="pgDash" class="page">
+        <div class="pg-title">Dashboard</div>
+        <div class="pg-sub">Real-time annotation progress overview.</div>
+        <div class="stat-row">
+          <div class="stat"><div class="stat-v" id="dAnnotators">—</div><div class="stat-l">Annotators</div></div>
+          <div class="stat"><div class="stat-v" id="dBatches">—</div><div class="stat-l">Batches</div></div>
+          <div class="stat"><div class="stat-v" id="dAnnotations">—</div><div class="stat-l">Annotations</div></div>
+          <div class="stat"><div class="stat-v" id="dCompletion">—</div><div class="stat-l">Completion</div></div>
+        </div>
+        <div class="scard"><div class="scard-title">Batch Progress</div>
+          <div id="dashBatches"><div class="loading">Loading…</div></div></div>
+      </div>
+
+      <!-- USERS -->
+      <div id="pgUsers" class="page">
+        <div class="pg-title">User Management</div>
+        <div class="pg-sub">Create annotator and admin accounts. Works on any device.</div>
+        <div class="scard"><div class="scard-title">Create New User</div>
+          <div class="form-row">
+            <div class="fc"><label>Full Name</label><input id="uName" type="text" placeholder="Jane Smith"></div>
+            <div class="fc"><label>Email</label><input id="uEmail" type="email" placeholder="jane@farm.com"></div>
+            <div class="fc"><label>Password</label><input id="uPass" type="password" placeholder="min 6 chars"></div>
+            <div class="fc" style="flex:0 0 130px"><label>Role</label>
+              <select id="uRole"><option value="annotator">Annotator</option><option value="admin">Admin</option></select></div>
+            <div class="fc" style="flex:0 0 auto;justify-content:flex-end">
+              <button class="btn" onclick="createUser()">Create User</button></div>
+          </div>
+          <div id="uStat" class="status"></div></div>
+        <div class="scard"><div class="scard-title">All Users</div>
+          <div class="dtable-wrap" id="userTW"><div class="loading">Loading…</div></div></div>
+      </div>
+
+      <!-- BATCHES -->
+      <div id="pgBatches" class="page">
+        <div class="pg-title">Batch Management</div>
+        <div class="pg-sub">Upload chicken crop images and assign annotation batches to annotators.</div>
+        <div class="scard"><div class="scard-title">Create New Batch</div>
+          <div class="form-row">
+            <div class="fc"><label>Batch Name</label><input id="bName" type="text" placeholder="Farm A — Week 1"></div>
+            <div class="fc"><label>Assign To</label><select id="bAnnotator"></select></div>
+          </div>
+          <div style="margin-bottom:12px">
+            <label style="display:block;font-size:11px;font-weight:600;color:var(--mut);letter-spacing:.06em;text-transform:uppercase;margin-bottom:5px">
+              Upload Images (JPG · PNG · WebP — multiple allowed)</label>
+            <input id="bImages" type="file" accept="image/jpeg,image/png,image/webp" multiple
+              onchange="previewFiles()" style="color:var(--txt2)"></div>
+          <div id="imgPrev" class="img-prev-row"></div>
+          <div style="margin-top:14px"><button id="bUpBtn" class="btn" onclick="createBatch()">Upload &amp; Create Batch</button></div>
+          <div id="bStat" class="status"></div></div>
+        <div class="scard"><div class="scard-title">All Batches</div>
+          <div id="bListWrap"><div class="loading">Loading…</div></div></div>
+      </div>
+
+      <!-- IMAGE VIEW -->
+      <div id="pgImages" class="page">
+        <button class="ann-back" style="margin-bottom:12px" onclick="goPage('pgBatches')">← Back to Batches</button>
+        <div class="pg-title" id="imgPageTitle">Images</div>
+        <div class="ig-grid" id="imgGrid"></div>
+      </div>
+
+      <!-- SCHEMA / PARAMETERS -->
+      <div id="pgSchema" class="page">
+        <div class="pg-title">Annotation Parameters</div>
+        <div class="pg-sub">Edit categories, options, and questions. Changes apply immediately to all annotators.</div>
+        <div class="schema-acts">
+          <button class="btn" onclick="saveSchema()">💾 Save Changes</button>
+          <button class="btn btn-sec" onclick="resetSchema()">Reset to Defaults</button>
+        </div>
+        <div id="sStat" class="status"></div>
+        <div class="schema-cols">
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+              <span style="font-weight:700;font-size:14px">Label Categories</span>
+              <button class="tbtn" onclick="addCat()">+ Category</button></div>
+            <div id="catEditor"></div>
+          </div>
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+              <span style="font-weight:700;font-size:14px">Yes / No Questions</span>
+              <button class="tbtn" onclick="addQ()">+ Question</button></div>
+            <div id="qEditor"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RESULTS -->
+      <div id="pgResults" class="page">
+        <div class="pg-title">Results &amp; Export</div>
+        <div class="pg-sub">All annotations across all batches. Export JSON/CSV for your VQA pipeline.</div>
+        <div class="results-bar">
+          <button class="btn" onclick="exportJSON()">⬇ Export JSON</button>
+          <button class="btn btn-sec" onclick="exportCSV()">⬇ Export CSV</button>
+          <button class="btn btn-sec" onclick="loadResults()">↻ Refresh</button>
+          <span class="r-count" id="rCount"></span>
+        </div>
+        <div class="dtable-wrap" id="resultsWrap"><div class="loading">Loading…</div></div>
+      </div>
+
+    </div><!-- /main-scroll -->
+
+    <!-- ANNOTATE (full height, outside scroll) -->
+    <div id="pgAnnotate">
+      <div class="ann-topbar">
+        <button class="ann-back" onclick="PROFILE.role==='admin'?goPage('pgDash'):goPage('pgMyBatches')">← Back</button>
+        <span class="ann-btitle" id="annBatchTitle">Batch</span>
+        <div class="ann-prog">
+          <span class="ann-pct-t" id="annPct">0%</span>
+          <div class="ann-pb"><div class="ann-pf" id="annProgFill" style="width:0%"></div></div>
+          <span class="ann-ctr" id="annCounter">0/0</span>
+        </div>
+      </div>
+      <div id="annLoading" style="display:flex">Loading batch…</div>
+      <div id="annMain" style="display:none;flex:1;overflow:hidden;min-height:0">
+        <div class="thumb-strip" id="thumbs"></div>
+        <div class="img-area">
+          <div class="img-wrap">
+            <img id="annImg" src="" alt="">
+            <div id="annImgLoading" style="display:flex">Loading image…</div>
+          </div>
+          <div class="img-nav">
+            <button class="nav-arr" onclick="prevImg()">←</button>
+            <span class="img-fn" id="annImgName">—</span>
+            <button class="nav-arr" onclick="nextImg()">→</button>
+          </div>
+        </div>
+        <div class="label-panel">
+          <div class="lp-scroll" id="labelPanel"></div>
+          <div class="lp-actions">
+            <button class="btn-sn" onclick="saveAnn(true)">Save &amp; Next →</button>
+            <button class="btn-so" onclick="saveAnn(false)">Save only</button>
+            <div id="saveStat" class="status" style="text-align:center"></div>
+            <div class="kb-hint">← → navigate · Enter = save &amp; next</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div><!-- /main -->
+</div><!-- /appWrap -->
+
+<script>
+// Move annotate page outside scroll container so it fills full height
+document.getElementById("main").appendChild(document.getElementById("pgAnnotate"));
+</script>
+</body>
+</html>
